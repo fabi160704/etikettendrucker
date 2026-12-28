@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Etikettendrucker
+Comment=Etiketten auf dem DYMO LetraTag 200B gestalten und drucken
+Exec="@ORDNER@/etikett"
+Icon=@ORDNER@/static/logo.svg
+Terminal=false
+Categories=Office;
+Keywords=Etikett;Etiketten;DYMO;LetraTag;Drucker;Beschriftung;

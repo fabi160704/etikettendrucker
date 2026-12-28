@@ -1,0 +1,442 @@
+#!/usr/bin/python3
+"""Etiketten auf dem DYMO LetraTag 200B drucken, von Hand oder durch Claude.
+
+  etikett                                    öffnet die Webseite
+  etikett drucken "Salz" "Pfeffer"           ein Etikett je Text, | trennt Zeilen
+  etikett drucken "Kiste {1..12}"            zwölf Etiketten
+  etikett drucken Kiste --untertitel "Weihnachten" --symbol 🎄 --rahmen rund
+  etikett drucken --liste kisten.csv --vorlage Kiste
+  etikett drucken --json etiketten.json      volle Beschreibung, - liest die Standardeingabe
+  etikett vorschau ... -o bild.png           dieselben Angaben, malt nur ein Bild
+  etikett status | weiter | nochmal | abbrechen | beenden
+  etikett symbole müll                       sucht Symbole nach deutschem Namen
+
+Das Format für --json steht in CLAUDE.md im selben Ordner.
+"""
+
+import argparse
+import http.client
+import importlib.util
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ORDNER = Path(__file__).resolve().parent
+sys.path.insert(0, str(ORDNER))
+
+from etiketten.fehler import Fehler  # noqa: E402
+
+try:
+    for paket in ("fastapi", "uvicorn"):  # die braucht erst der Server, ihr Fehlen soll aber gleich auffallen
+        if importlib.util.find_spec(paket) is None:
+            raise ImportError(f"das Python-Paket {paket}")
+    from etiketten.anfrage import aufbereiten
+except Fehler as f:  # die Datei mit den eigenen Maßen stimmt nicht
+    sys.exit(f"Geht nicht: {f}")
+except (ImportError, ValueError) as fehlt:  # gi meldet eine fehlende Bibliothek als ValueError
+    sys.exit(f"Es fehlt noch etwas zum Laufen: {fehlt}\nWelche Pakete nötig sind, steht in der README unter \"Installieren\".")
+
+from etiketten import PORT, ablage, fassung, symbole  # noqa: E402
+from etiketten.etikett import AUSRICHTUNGEN, kurzname, platzhalter, pruefe  # noqa: E402
+from etiketten.satz import ARTEN, MARKEN  # noqa: E402
+from etiketten.zeichnen import RAHMEN  # noqa: E402
+
+ADRESSE = os.environ.get("ETIKETTEN_ADRESSE", f"http://localhost:{PORT}")
+PROTOKOLL = Path.home() / ".local/state/etikettendrucker/server.log"
+RUHIG = {"fertig", "abgebrochen"}
+WARTET_AUF_DICH = {"schneiden", "fehler", "unklar", "angehalten"}
+WEG = (OSError, ValueError, http.client.HTTPException)  # der Server antwortet nicht oder nicht verständlich
+
+
+# Server ----------------------------------------------------------------------
+
+
+def frage(weg, daten=None, methode=None, frist=60):
+    koerper = None if daten is None else json.dumps(daten).encode()
+    anfrage = urllib.request.Request(ADRESSE + weg, koerper, {"Content-Type": "application/json"}, method=methode or ("POST" if daten is not None else "GET"))
+    try:
+        with urllib.request.urlopen(anfrage, timeout=frist) as antwort:
+            return json.load(antwort)
+    except urllib.error.HTTPError as fehler:
+        try:
+            meldung = json.load(fehler)["fehler"]
+        except (ValueError, KeyError):
+            meldung = f"Der Server antwortet mit Fehler {fehler.code}, mehr steht in {PROTOKOLL}."
+        raise Fehler(meldung) from None
+
+
+def server_da():
+    try:
+        stand = frage("/api/status", frist=3)
+    except (*WEG, Fehler):
+        return None
+    return stand if isinstance(stand, dict) and "drucker" in stand else None
+
+
+def laufender_server():
+    """Der Stand des Servers oder None. In der Sandbox ist er nie zu sehen, das wäre sonst leicht zu verwechseln."""
+    stand = server_da()
+    if not stand and os.environ.get("SANDBOX_RUNTIME"):
+        raise Fehler("In der Sandbox von Claude Code sind Server und Drucker nicht erreichbar. Den Befehl bitte außerhalb der Sandbox starten. "
+                     "\"etikett vorschau\" geht auch hier.")
+    return stand
+
+
+def eigene_server():
+    """Prozesse, die dieses Programm hier im Ordner als Server gestartet hat."""
+    for prozess in Path("/proc").iterdir():
+        try:
+            teile = (prozess / "cmdline").read_bytes().split(b"\0")
+            if teile[1:3] == [b"-m", b"etiketten"] and b"--port" not in teile and (prozess / "cwd").resolve() == ORDNER:
+                yield int(prozess.name)
+        except OSError:
+            continue
+
+
+def beende_server():
+    woanders = "ETIKETTEN_ADRESSE" in os.environ
+    try:
+        frage("/api/beenden", {})
+    except Fehler as fehler:
+        if "druckt" in str(fehler) or woanders:
+            raise
+        for nummer in eigene_server():  # eine ältere Fassung, die diese Bitte noch nicht kennt
+            os.kill(nummer, signal.SIGTERM)
+    for _ in range(100):  # er trennt noch den Drucker, erst danach ist Platz für den nächsten
+        if not server_da() and (woanders or not any(eigene_server())):
+            return
+        time.sleep(0.2)
+    raise Fehler("Der Server lässt sich nicht beenden.")
+
+
+def starte_server():
+    stand = laufender_server()
+    if stand and stand.get("fassung") != fassung() and not any(a["aktionen"] for a in stand["auftraege"]):
+        beende_server()  # Programm oder Maße haben sich geändert
+        stand = None
+    if stand:
+        return
+    PROTOKOLL.parent.mkdir(parents=True, exist_ok=True)
+    with PROTOKOLL.open("a") as protokoll:
+        subprocess.Popen([sys.executable, "-m", "etiketten"], cwd=ORDNER, stdin=subprocess.DEVNULL, stdout=protokoll, stderr=protokoll, start_new_session=True)
+    for _ in range(80):
+        if server_da():
+            return
+        time.sleep(0.15)
+    raise Fehler(f"Der Server startet nicht. Warum, steht in {PROTOKOLL}.")
+
+
+# Angaben in eine Anfrage übersetzen --------------------------------------------
+
+
+def anfrage_aus(a):
+    quellen = [bool(a.texte), a.json is not None, a.liste is not None]
+    if sum(quellen) > 1:
+        raise Fehler("Bitte entweder Texte, --json oder --liste angeben.")
+    stil = {k: v for k, v in {
+        "untertitel": a.untertitel and umbruch(a.untertitel), "symbol": a.symbol, "bild": a.bild and str(Path(a.bild).resolve()), "qr": a.qr, "strichcode": a.strichcode, "ean": a.ean,
+        "schrift": a.schrift, "fett": False if a.mager else None, "kursiv": a.kursiv or None, "rahmen": a.rahmen, "negativ": a.negativ or None,
+        "laenge_mm": a.laenge, "ausrichtung": a.ausrichtung, "kopien": a.kopien}.items() if v is not None}
+    rest = {k: v for k, v in {"art": a.art, "marken": a.marken, "rand_mm": a.rand, "titel": a.titel, "gleich": False if a.verschieden_gross else None,
+                              "pause": False if a.ohne_pause else None}.items() if v is not None}
+
+    if a.json is not None:
+        if stil:
+            raise Fehler("Mit --json steht das Aussehen in der JSON-Datei, die Schalter dafür gelten hier nicht.")
+        try:
+            daten = json.loads(sys.stdin.read() if a.json == "-" else lies_datei(a.json))
+        except ValueError as fehler:
+            raise Fehler(f"Das ist kein gültiges JSON: {fehler}") from None
+        if not (isinstance(daten, dict) and ("etiketten" in daten or "liste" in daten)):
+            daten = {"etiketten": daten if isinstance(daten, list) else [daten]}
+        if isinstance(daten.get("etiketten"), list):
+            bilder_finden(daten["etiketten"], Path.cwd())
+            return nur_mit_liste({**daten, **rest})
+        if isinstance(daten.get("liste"), dict):
+            bilder_finden([daten["liste"].get("vorlage")], Path.cwd())
+        return {**daten, **rest}
+
+    if a.liste is not None:
+        text = sys.stdin.read() if a.liste == "-" else lies_datei(a.liste)
+        if a.vorlage and (stil or a.vorlagentext):
+            raise Fehler("Das Aussehen kommt aus der Vorlage, die Schalter dafür gelten hier nicht.")
+        # Ohne eigenen Text kommt die ganze Zeile aufs Etikett. Holen die Schalter schon einzelne Spalten, genügt die erste
+        haupttext = a.vorlagentext or ("{1}" if platzhalter(pruefe({"text": "x", **stil})) else "{*}")
+        return {"liste": {"vorlage": a.vorlage or {"text": umbruch(haupttext), **stil}, "text": text}, **rest}
+
+    if a.vorlage or a.vorlagentext:
+        raise Fehler("Eine Vorlage braucht eine Liste: --liste DATEI")
+    texte = [umbruch(t) for t in a.texte] or ([""] if stil.keys() & {"symbol", "bild", "qr", "strichcode", "ean"} else [])
+    if not texte:
+        raise Fehler("Was soll aufs Etikett? Zum Beispiel: etikett drucken \"Salz\"")
+    return nur_mit_liste({"etiketten": [{"text": t, **stil} for t in texte], **rest})
+
+
+def lies_datei(name):
+    try:
+        roh = Path(name).read_bytes()
+    except FileNotFoundError:
+        raise Fehler(f"Die Datei {name} gibt es nicht.") from None
+    except OSError as fehler:
+        raise Fehler(f"{name} lässt sich nicht lesen: {fehler.strerror}.") from None
+    try:
+        return roh.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        return roh.decode("cp1252", errors="replace")  # Tabellen aus Excel
+
+
+def umbruch(text):
+    """| und \\n beginnen eine neue Zeile."""
+    return re.sub(r"\s*(?:\||\\n)\s*", "\n", text)
+
+
+def nur_mit_liste(anfrage):
+    """Ein vergessenes --liste fällt hier auf, statt dass {Name} gedruckt wird."""
+    for n, e in enumerate(anfrage["etiketten"], 1):
+        try:
+            namen = [name for name in platzhalter(pruefe(e)) if not re.search(r"[\":]", name)]  # QR-Codes dürfen JSON enthalten
+            if namen:
+                raise Fehler(f"Der Platzhalter {{{namen[0]}}} braucht eine Liste: --liste DATEI, in JSON \"liste\". Zum Zählen gibt es {{1..12}} und {{nr}}.")
+        except Fehler as fehler:
+            raise Fehler(f"Etikett {n}: {fehler}" if len(anfrage["etiketten"]) > 1 else str(fehler)) from None
+    return anfrage
+
+
+def bilder_finden(etiketten, ordner):
+    """Bildpfade aus JSON gelten ab hier, der Server läuft in einem anderen Ordner."""
+    for e in etiketten:
+        if not isinstance(e, dict):
+            continue
+        stellen = [(e, "bild")] + [(b, "daten") for b in e.get("bausteine") or [] if isinstance(b, dict) and b.get("art") == "bild"]
+        for wo, feld in stellen:
+            if isinstance(wo.get(feld), str) and wo[feld] and not wo[feld].startswith("data:"):
+                wo[feld] = str(ordner / Path(wo[feld]).expanduser())
+
+
+def uebersicht(satz, titel):
+    from etiketten.vorschau import zusammenfassung
+    stuecke = len(satz.teile)
+    return f"{titel}: {zusammenfassung(satz)}" + (f", {stuecke} Stücke" if stuecke > 1 else "")
+
+
+# Befehle ---------------------------------------------------------------------
+
+
+def zeige_umfang(satz, titel, rest_mm):
+    print(uebersicht(satz, titel))
+    if satz.band_mm > rest_mm:
+        print(f"Achtung: Auf der Kassette sind nur noch rund {rest_mm / 10:.0f} cm. Der Drucker merkt nicht, wenn das Band ausgeht.")
+
+
+def vorschau(a):
+    from etiketten.vorschau import HOECHSTENS, blatt
+    alle, satz, titel = aufbereiten(anfrage_aus(a))
+    ziel = Path(a.ausgabe)
+    blatt(satz, [kurzname(e) + (f"  (x{e['kopien']})" if e["kopien"] > 1 else "") for e in alle]).save(ziel)
+    zeige_umfang(satz, titel, ablage.band()["rest_mm"])
+    print(f"Bild: {ziel.resolve()}" + (f" (die ersten {HOECHSTENS} von {len(alle)})" if len(alle) > HOECHSTENS else ""))
+
+
+def drucken(a):
+    anfrage = anfrage_aus(a)
+    _, satz, titel = aufbereiten(anfrage)  # Fehler zeigen, bevor der Server startet
+    starte_server()
+    zeige_umfang(satz, titel, frage("/api/status")["band"]["rest_mm"])
+    auftrag = frage("/api/drucken", {**anfrage, "herkunft": a.herkunft})
+    print(f"Auftrag {auftrag['nr']} ist in der Warteschlange. Stand: etikett status")
+    if a.warten:
+        return warte(auftrag["nr"])
+    return 0
+
+
+def warte(nr):
+    zuletzt, weg_seit = None, None
+    while True:
+        try:
+            stand = frage("/api/status")
+            weg_seit = None
+        except WEG:
+            weg_seit = weg_seit or time.monotonic()
+            if time.monotonic() - weg_seit > 6:
+                print(f"Der Server ist weg. Wie viel von Auftrag {nr} gedruckt ist, zeigt ein Blick auf den Drucker. Der Rest steht nach dem nächsten Start bei \"etikett status\".")
+                return 2
+            time.sleep(1)
+            continue
+        auftrag = next((x for x in stand["auftraege"] if x["nr"] == nr), None)
+        if auftrag is None:
+            raise Fehler(f"Auftrag {nr} gibt es nicht mehr.")
+        zeile = beschreibe(auftrag)
+        if zeile != zuletzt:
+            print(zeile, flush=True)
+            zuletzt = zeile
+        if auftrag["stand"] in RUHIG:
+            return 0 if auftrag["stand"] == "fertig" else 1
+        if auftrag["stand"] in WARTET_AUF_DICH:
+            print(naechster_schritt(auftrag))
+            return 2
+        if auftrag.get("haengt_an"):
+            davor = next(x for x in stand["auftraege"] if x["nr"] == auftrag["haengt_an"])
+            print(f"Davor ist noch etwas zu klären. {beschreibe(davor)}\n{naechster_schritt(davor)}\nDanach druckt Auftrag {nr} von selbst.")
+            return 2
+        time.sleep(1)
+
+
+def naechster_schritt(auftrag):
+    return "Weiter geht es auf der Webseite oder mit: " + ", ".join(f"etikett {x} {auftrag['nr']}" for x in auftrag["aktionen"])
+
+
+def beschreibe(a):
+    stand = {"wartet": "wartet", "sucht": "sucht den Drucker", "druckt": "druckt", "schneiden": "wartet aufs Abschneiden", "fehler": "Fehler",
+             "unklar": "unklar, ob gedruckt", "angehalten": "angehalten", "fertig": "fertig", "abgebrochen": "abgebrochen"}[a["stand"]]
+    stueck = f", Stück {a['teil']} von {a['teile']}" if a["teile"] > 1 and a["stand"] not in RUHIG | {"schneiden"} else ""
+    meldung = a["meldung"] if a["meldung"].lower() != f"{stand}." else ""
+    return f"Auftrag {a['nr']} ({a['titel']}): {stand}{stueck}. {meldung}".strip()
+
+
+def beenden(_a):
+    if laufender_server():
+        beende_server()
+    print("Der Server ist aus.")
+
+
+def status(_a):
+    stand = laufender_server()
+    if not stand:
+        offen = len(ablage.offene())
+        print("Der Server läuft nicht." + (f" Vom letzten Mal sind noch {offen} Aufträge offen, \"etikett\" öffnet sie." if offen else " Es ist nichts in Arbeit."))
+        return
+    d, band = stand["drucker"], stand["band"]
+    print(f"Drucker: {'Probedrucker, ' if d['probe'] else ''}{d['stand']}{' (' + d['meldung'] + ')' if d['meldung'] else ''}")
+    print(f"Band: {band['farbe']}, noch rund {band['rest_mm'] / 10:.0f} von {band['laenge_mm'] / 10:.0f} cm")
+    fertige = [x["nr"] for x in stand["auftraege"] if not x["aktionen"]][-5:]
+    for auftrag in stand["auftraege"]:
+        if auftrag["aktionen"] or auftrag["nr"] in fertige:
+            print(beschreibe(auftrag))
+
+
+def aktion(a):
+    stand = laufender_server()
+    if not stand:
+        raise Fehler("Der Server läuft nicht, es ist nichts in Arbeit.")
+    offen = [x for x in stand["auftraege"] if a.befehl in x["aktionen"]]
+    nr = a.nr or (offen[0]["nr"] if offen else None)
+    if nr is None:
+        raise Fehler(f"Es gibt gerade keinen Auftrag für \"{a.befehl}\".")
+    auftrag = frage(f"/api/auftraege/{nr}/{a.befehl}", {})
+    print(f"Auftrag {nr} ({auftrag['titel']}) " + {"weiter": "geht weiter.", "nochmal": "druckt das Stück noch einmal.", "abbrechen": "wird abgebrochen."}[a.befehl])
+
+
+def oeffnen(_a=None):
+    starte_server()
+    print(f"Die Seite läuft unter {ADRESSE}")
+    try:
+        subprocess.Popen(["xdg-open", ADRESSE], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        print("Der Browser lässt sich nicht von hier öffnen, weil xdg-open fehlt.")
+
+
+def symbolsuche(a):
+    treffer = symbole.suche(" ".join(a.woerter), 30) if a.woerter else [s for g in symbole.auswahl() for s in g["symbole"]]
+    print("\n".join(f"{t['zeichen']}  {t['name']}" for t in treffer) or "Dazu gibt es kein Symbol.")
+
+
+def schriftliste(_a):
+    from etiketten.web import schriften
+    print("\n".join(schriften()))
+
+
+def vorlagenliste(_a):
+    print("\n".join(f"{name}: {kurzname(e)}" for name, e in sorted(ablage.vorlagen().items())) or "Noch keine Vorlage gespeichert, das geht auf der Webseite.")
+
+
+def einrichten(_a):
+    """Legt den Eintrag im Anwendungsmenü an und sagt, was noch fehlt."""
+    ziel = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share") / "applications/etikettendrucker.desktop"
+    ziel.parent.mkdir(parents=True, exist_ok=True)
+    ziel.write_text((ORDNER / "etikettendrucker.desktop").read_text().replace("@ORDNER@", str(ORDNER)))
+    print(f"\"Etikettendrucker\" steht jetzt im Anwendungsmenü ({ziel}).")
+    programme = {"fc-list": "das Programm fc-list aus fontconfig (für die Schriften)", "qrencode": "das Programm qrencode (für QR-Codes)",
+                 "xdg-open": "das Programm xdg-open aus xdg-utils (zum Öffnen der Seite)"}
+    fehlt = [text for name, text in programme.items() if not shutil.which(name)]
+    if shutil.which("fc-list"):
+        fehlt += [f"die Schrift {s} (für Symbole)" for s in symbole.SCHRIFTEN[:2] if not symbole.datei(s)]
+    fehlt += ["die deutschen Symbolnamen aus CLDR (für die Symbolsuche)"] if not symbole.suche("Schraubenschlüssel") else []
+    print("Es fehlt noch: " + ", ".join(fehlt) + ". Die README nennt die Pakete." if fehlt else "Alles Nötige ist da.")
+
+
+def testdruck(a):
+    starte_server()
+    print(f"Auftrag {frage('/api/testdruck', {})['nr']} ist in der Warteschlange. Was darauf zu sehen sein soll, steht in der README.")
+
+
+def zerlege(werte):
+    p = argparse.ArgumentParser(prog="etikett", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    unter = p.add_subparsers(dest="befehl")
+    for name, tu, hilfe in (("drucken", drucken, "Etiketten drucken"), ("vorschau", vorschau, "nur ein Bild malen, ohne Drucker")):
+        b = unter.add_parser(name, help=hilfe)
+        b.set_defaults(tu=tu)
+        b.add_argument("texte", nargs="*", help="je Text ein Etikett, | beginnt eine neue Zeile, {1..12} zählt durch")
+        b.add_argument("--json", metavar="DATEI", help="Etiketten als JSON, - für die Standardeingabe")
+        b.add_argument("--liste", metavar="DATEI", help="Text oder CSV, je Zeile ein Etikett, - für die Standardeingabe")
+        b.add_argument("--vorlage", metavar="NAME", help="gespeicherte Vorlage für --liste")
+        b.add_argument("--vorlagentext", metavar="TEXT", help="Text für --liste, etwa \"{Name} | {Raum}\". Ohne ihn kommt die ganze Zeile aufs Etikett")
+        g = b.add_argument_group("Aussehen")
+        g.add_argument("--untertitel", help="kleinere Zeile darunter")
+        g.add_argument("--symbol", help="Symbol davor, siehe etikett symbole")
+        g.add_argument("--bild", metavar="DATEI")
+        g.add_argument("--qr", metavar="INHALT")
+        g.add_argument("--strichcode", metavar="INHALT", help="Code 128")
+        g.add_argument("--ean", metavar="NUMMER")
+        g.add_argument("--schrift", help="siehe etikett schriften")
+        g.add_argument("--mager", action="store_true", help="nicht fett")
+        g.add_argument("--kursiv", action="store_true")
+        g.add_argument("--rahmen", choices=list(RAHMEN))
+        g.add_argument("--negativ", action="store_true", help="weiß auf schwarz")
+        g.add_argument("--laenge", type=float, metavar="MM", help="fertige Länge, sonst so lang wie nötig")
+        g.add_argument("--ausrichtung", choices=AUSRICHTUNGEN)
+        g = b.add_argument_group("Druck")
+        g.add_argument("--kopien", type=int)
+        g.add_argument("--art", choices=ARTEN, help="einzeln oder als Streifen zum Zerschneiden (bei mehreren Etiketten die Vorgabe)")
+        g.add_argument("--marken", choices=MARKEN, help="Schnittmarken")
+        g.add_argument("--rand", type=float, metavar="MM", help="Abstand zur Schnittmarke")
+        g.add_argument("--verschieden-gross", action="store_true", help="jedes Etikett so groß wie möglich statt alle gleich")
+        g.add_argument("--ohne-pause", action="store_true", help="bei --art einzeln nicht aufs Abschneiden warten")
+        g.add_argument("--titel", help="Name in Warteschlange und Verlauf")
+        if name == "vorschau":
+            b.add_argument("-o", "--ausgabe", default="etiketten.png", metavar="PNG")
+        else:
+            b.add_argument("--warten", action="store_true", help="erst zurückkehren, wenn gedruckt ist oder jemand etwas tun muss")
+            b.add_argument("--herkunft", default="Befehl", help="wer druckt, steht in der Warteschlange")
+    for name, tu, hilfe in (("status", status, "Drucker, Band und Aufträge"), ("testdruck", testdruck, "Streifen mit Lineal für den ersten Druck"),
+                            ("einrichten", einrichten, "Eintrag im Anwendungsmenü anlegen und prüfen, was fehlt"),
+                            ("schriften", schriftliste, "alle Schriften"), ("vorlagen", vorlagenliste, "gespeicherte Vorlagen"), ("oeffnen", oeffnen, "Webseite öffnen"),
+                            ("beenden", beenden, "Server ausschalten, er startet bei Bedarf von selbst wieder")):
+        unter.add_parser(name, help=hilfe).set_defaults(tu=tu)
+    for name, hilfe in (("weiter", "nach dem Abschneiden weiterdrucken"), ("nochmal", "das letzte Stück wiederholen"), ("abbrechen", "Auftrag beenden")):
+        b = unter.add_parser(name, help=hilfe)
+        b.add_argument("nr", nargs="?", type=int, help="Nummer, sonst der erste passende Auftrag")
+        b.set_defaults(tu=aktion)
+    b = unter.add_parser("symbole", help="Symbole nach deutschem Namen suchen")
+    b.add_argument("woerter", nargs="*")
+    b.set_defaults(tu=symbolsuche)
+    return p.parse_args(werte)
+
+
+if __name__ == "__main__":
+    argumente = zerlege(sys.argv[1:])
+    try:
+        sys.exit(getattr(argumente, "tu", oeffnen)(argumente) or 0)
+    except Fehler as f:
+        if len(sys.argv) == 1 and not sys.stderr.isatty():  # aus dem Anwendungsmenü gestartet, dort liest niemand mit
+            subprocess.run(["notify-send", "--app-name=Etikettendrucker", "Etikettendrucker", str(f)], check=False)
+        sys.exit(f"Geht nicht: {f}")
+    except KeyboardInterrupt:
+        sys.exit(130)

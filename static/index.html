@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Etikettendrucker</title>
+  <link rel="icon" href="logo.svg">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="kopf">
+    <h1 class="marke"><img src="logo.svg" alt="" width="26" height="26">Etikettendrucker</h1>
+    <nav>
+      <button id="neu" class="kopfknopf">Neu</button>
+      <button id="vorlagen-knopf" class="kopfknopf">Vorlagen</button>
+      <button id="verlauf-knopf" class="kopfknopf">Verlauf</button>
+    </nav>
+    <div class="kopf-rechts">
+      <button id="band-knopf" class="pille" popovertarget="band-menue"><i id="band-farbe" class="farbe"></i><span id="band-text">Band</span></button>
+      <button id="drucker-knopf" class="pille" popovertarget="drucker-menue"><i id="drucker-licht" class="licht"></i><span id="drucker-text">Drucker</span></button>
+    </div>
+  </header>
+
+  <section id="matte" class="matte" aria-label="Vorschau">
+    <div id="stuecke" class="stuecke"></div>
+    <p id="matte-text" class="matte-text" role="status"></p>
+  </section>
+
+  <main>
+    <section class="karte bau" aria-labelledby="bau-titel">
+      <div class="karte-kopf">
+        <h2 id="bau-titel">Etikett</h2>
+        <button id="als-vorlage" class="knopf klein">Als Vorlage speichern</button>
+      </div>
+      <div class="reihe" id="bausteine" role="tablist" aria-label="Bausteine von links nach rechts"></div>
+      <div id="eigenschaften" role="tabpanel"></div>
+    </section>
+
+    <div class="seite">
+      <section class="karte" aria-labelledby="form-titel">
+        <h2 id="form-titel">Form</h2>
+        <div id="rahmen" class="rahmenwahl" role="radiogroup" aria-label="Rahmen"></div>
+        <label class="haken"><input type="checkbox" id="negativ"> Weiß auf Schwarz</label>
+        <div class="feld">
+          <span class="feldname">Länge</span>
+          <div class="nebeneinander">
+            <div class="umschalter" id="laenge-art"><button data-wert="auto">Passend</button><button data-wert="fest">Fest</button></div>
+            <label class="masszahl" id="laenge-feld"><input type="number" id="laenge" min="5" max="640" step="any" aria-label="Fertige Länge in Millimetern"> mm</label>
+          </div>
+        </div>
+        <div class="feld" id="ausrichtung-feld">
+          <span class="feldname">Inhalt steht</span>
+          <div class="umschalter" id="ausrichtung"><button data-wert="links">Links</button><button data-wert="mitte">Mitte</button><button data-wert="rechts">Rechts</button></div>
+        </div>
+      </section>
+
+      <section class="karte" aria-labelledby="druck-titel">
+        <h2 id="druck-titel">Drucken</h2>
+        <div class="umschalter breit" id="modus"><button data-wert="eins">Ein Etikett</button><button data-wert="liste">Ganze Liste</button></div>
+        <div id="liste-feld">
+          <label>Je Zeile ein Etikett
+            <textarea id="liste" rows="6" spellcheck="false" placeholder="Kiste {1..12}&#10;Schrauben | M4 x 20&#10;oder eine Tabelle einfügen"></textarea>
+          </label>
+          <p class="hinweis" id="liste-hinweis"></p>
+          <button id="liste-datei" class="knopf klein">Aus Datei laden</button>
+          <input type="file" id="liste-wahl" accept=".csv,.tsv,.txt" hidden>
+        </div>
+        <label class="feld zeile-feld" id="kopien-feld"><span class="feldname">Kopien</span><input type="number" id="kopien" min="1" max="200" step="1"></label>
+        <div id="art-feld">
+          <div class="umschalter breit" id="art"><button data-wert="einzeln">Einzeln</button><button data-wert="streifen">Als Streifen</button></div>
+          <p class="hinweis" id="art-hinweis"></p>
+        </div>
+        <details>
+          <summary>Mehr zum Zuschnitt</summary>
+          <div class="feld"><span class="feldname">Schnittmarken</span>
+            <div class="umschalter" id="marken"><button data-wert="linie">Linie</button><button data-wert="ecken">Ecken</button><button data-wert="ohne">Keine</button></div></div>
+          <label class="feld zeile-feld"><span class="feldname">Rand bis zum Schnitt</span><span class="masszahl"><input type="number" id="rand" min="0" max="30" step="any"> mm</span></label>
+          <label class="haken" id="gleich-feld"><input type="checkbox" id="gleich"> Schrift in der ganzen Liste gleich groß</label>
+        </details>
+        <p id="bilanz" class="bilanz" aria-live="polite"></p>
+        <button id="drucken" class="knopf haupt gross">Drucken</button>
+      </section>
+    </div>
+  </main>
+
+  <aside id="auftraege" class="auftraege" aria-label="Druckaufträge" aria-live="polite"></aside>
+  <div id="meldung" class="meldung" role="status" popover="manual"></div>
+
+  <div id="drucker-menue" class="menue" popover>
+    <h3 id="drucker-name">LetraTag 200B</h3>
+    <p id="drucker-lage"></p>
+    <dl id="drucker-info"></dl>
+    <div class="knopfreihe">
+      <button class="knopf haupt" id="suchen">Drucker suchen</button>
+      <button class="knopf" id="trennen">Trennen</button>
+      <button class="knopf" id="testdruck">Testdruck</button>
+    </div>
+    <label class="haken"><input type="checkbox" id="probe"> Probedrucker: zeigt nur am Bildschirm, was herauskäme</label>
+    <details>
+      <summary>Er wird nicht gefunden?</summary>
+      <ul>
+        <li>Am Gerät den Knopf drücken. Nach fünf Minuten ohne Druck schaltet es sich selbst aus.</li>
+        <li>Die DYMO-App am Handy schließen, der Drucker kann nur eine Verbindung.</li>
+        <li>In den Bluetooth-Einstellungen des Desktops nicht koppeln. Steht er dort, bitte entfernen.</li>
+        <li>Frische Alkali-Batterien einlegen, eine schwache von vieren reicht für blassen Druck.</li>
+      </ul>
+    </details>
+  </div>
+
+  <div id="band-menue" class="menue" popover>
+    <h3>Band in der Kassette</h3>
+    <div id="band-farben" class="farbwahl" role="radiogroup" aria-label="Farbe"></div>
+    <label class="feld zeile-feld"><span class="feldname">Noch übrig</span><span class="masszahl"><input type="number" id="band-rest" min="0" max="2000" step="1"> cm</span></label>
+    <div class="knopfreihe">
+      <button class="knopf" data-kassette="4000">Neue Kassette, 4 m</button>
+      <button class="knopf" data-kassette="2000">Aufbügelband, 2 m</button>
+    </div>
+    <p class="hinweis">Der Drucker weiß nicht, wie viel Band noch da ist. Die Seite zählt mit.</p>
+  </div>
+
+  <dialog id="vorlagen-dialog" class="dialog">
+    <div class="karte-kopf"><h2>Vorlagen</h2><form method="dialog"><button class="knopf klein">Schließen</button></form></div>
+    <div id="vorlagen"></div>
+  </dialog>
+  <dialog id="verlauf-dialog" class="dialog">
+    <div class="karte-kopf"><h2>Verlauf</h2><form method="dialog"><button class="knopf klein">Schließen</button></form></div>
+    <div id="verlauf"></div>
+  </dialog>
+  <dialog id="name-dialog" class="dialog schmal">
+    <form method="dialog" id="name-form">
+      <h2>Als Vorlage speichern</h2>
+      <label>Name<input id="name" required maxlength="60" autocomplete="off"></label>
+      <p class="hinweis">Mit Platzhaltern wie {Name} oder {nr} wird daraus eine Vorlage für Listen. Der Befehl etikett findet sie unter demselben Namen.</p>
+      <div class="knopfreihe"><button type="button" class="knopf" id="name-abbrechen">Abbrechen</button><button class="knopf haupt" value="ja">Speichern</button></div>
+    </form>
+  </dialog>
+
+  <script src="app.js" type="module"></script>
+</body>
+</html>
